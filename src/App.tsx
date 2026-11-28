@@ -61,7 +61,7 @@ import { CHAINS, CUSTOM_CHAIN_ID, chainSelectOptions, parseChainIdInput, resolve
 import { openRpcSession, rpcBatch, rpcRequest, type RpcSession } from "./lib/rpc";
 import { CURRENCIES, CURRENCY_BY_CODE, POPULAR_CODES, flagEmoji } from "./lib/currencies";
 import { RATE_ATTRIBUTION, REFRESH_WINDOW_END, REFRESH_WINDOW_START, fetchDailyRates, fetchMastercardRates, fetchSourceRates, fetchUnionPayRates, fetchVisaRates, inRefreshWindow, todayKey, type RateCrossCheck } from "./lib/dailyRates";
-import { type RateSortKey } from "./lib/rates";
+import { computeSpread, isUsableRate, type RateSortKey, type SpreadResult } from "./lib/rates";
 
 type CategoryId = "reverse" | "crypto" | "developer" | "general" | "exchange";
 type ToolId =
@@ -3218,13 +3218,42 @@ function useRateTable(enabled: boolean) {
     (code: string, key: RateSortKey) => {
       if (code === "USD") return 1;
       if (key === "unionpay") return getUnionPay(code) ?? null;
+      if (key === "mastercard") return getMastercard(code) ?? null;
+      if (key === "visa") return getVisa(code) ?? null;
       if (key === "google") return getGoogle(code) ?? null;
       if (key === "sina") return getSina(code) ?? null;
       if (key === "xe") return getXe(code) ?? null;
-      if (key === "code") return null;
+      if (key === "reference") return get(code);
+      if (key === "code" || key === "spread") return null;
       return get(code);
     },
-    [get, getUnionPay, getGoogle, getSina, getXe],
+    [get, getUnionPay, getMastercard, getVisa, getGoogle, getSina, getXe],
+  );
+
+  /**
+   * Spread across the non-Visa sources for one currency, or null when fewer than
+   * two sources have a quote. Visa is excluded because the configured endpoint
+   * is the sandbox, whose simulated numbers would dominate every comparison.
+   */
+  const spread = useCallback(
+    (code: string) => {
+      if (code === "USD") return null;
+      const candidates: Array<{ key: string; label: string; value: number | null }> = [
+        { key: "unionpay", label: "银联", value: getUnionPay(code) },
+        { key: "mastercard", label: "Mastercard", value: getMastercard(code) },
+        { key: "google", label: "Google", value: getGoogle(code) },
+        { key: "sina", label: "新浪", value: getSina(code) },
+        { key: "xe", label: "XE", value: getXe(code) },
+        { key: "reference", label: "currency-api", value: get(code) },
+        { key: "backup", label: "ExchangeRate-API", value: getBackup(code) },
+      ];
+      return computeSpread(
+        candidates
+          .filter((c): c is { key: string; label: string; value: number } => isUsableRate(c.value))
+          .map((c) => ({ key: c.key, label: c.label, value: c.value })),
+      );
+    },
+    [get, getUnionPay, getMastercard, getGoogle, getSina, getXe, getBackup],
   );
 
   const loadedCount = CURRENCIES.filter((currency) => hasAny(currency.code)).length;
@@ -3245,6 +3274,7 @@ function useRateTable(enabled: boolean) {
     getXe,
     hasAny,
     best,
+    spread,
     refresh: () => refresh(true),
     status,
     asOf,
@@ -3271,6 +3301,37 @@ function RateCell({ value, origin, highlight, muted, real }: { value?: number | 
     <td className="whitespace-nowrap px-4 py-2.5">
       <span className={cn("font-mono text-sm", highlight ? "font-bold text-accent" : real ? "font-semibold text-text" : muted ? "text-muted" : "text-text")}>{formatRate(value)}</span>
       {origin ? <span className="ml-1.5 text-[10px] text-faint">{origin}</span> : null}
+    </td>
+  );
+}
+
+/**
+ * The cross-platform spread cell.
+ *
+ * A dash means fewer than two sources quoted this currency, so there is nothing
+ * to compare; the tooltip says so rather than showing a misleading 0%.
+ */
+function SpreadCell({ spread }: { spread: SpreadResult | null }) {
+  if (!spread) {
+    return (
+      <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-faint" title="只有一个来源有数据，无法比较">
+        —
+      </td>
+    );
+  }
+  const tone =
+    spread.spreadPct >= 2
+      ? "text-red-500 dark:text-red-400"
+      : spread.spreadPct >= 0.5
+        ? "text-amber-600 dark:text-amber-400"
+        : "text-muted";
+  return (
+    <td
+      className="whitespace-nowrap px-4 py-2.5"
+      title={`${spread.count} 个来源 · 中位数 ${formatRate(spread.median)} · 最低 ${spread.min.label} ${formatRate(spread.min.value)} · 最高 ${spread.max.label} ${formatRate(spread.max.value)}`}
+    >
+      <span className={cn("font-mono text-sm font-semibold", tone)}>{spread.spreadPct.toFixed(2)}%</span>
+      <span className="ml-1.5 text-[10px] text-faint">{spread.count}</span>
     </td>
   );
 }
@@ -3337,6 +3398,22 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
     rows.sort((a, b) => {
       const dir = sortDir === "asc" ? 1 : -1;
       if (sortKey === "code") return a.code.localeCompare(b.code) * dir;
+
+      // Spread ranking: currencies with fewer than two quotes have no measurable
+      // difference, so they always sink below the ranked ones (in both
+      // directions) instead of masquerading as a 0% agreement.
+      if (sortKey === "spread") {
+        const as = live.spread(a.code);
+        const bs = live.spread(b.code);
+        if (as === null && bs === null) return popularity(a.code) - popularity(b.code) || a.code.localeCompare(b.code);
+        if (as === null) return 1;
+        if (bs === null) return -1;
+        if (as.spreadPct !== bs.spreadPct) return (as.spreadPct - bs.spreadPct) * dir;
+        // Tie-break on how many sources backed the number: more sources first.
+        if (as.count !== bs.count) return bs.count - as.count;
+        return a.code.localeCompare(b.code);
+      }
+
       const av = live.best(a.code, sortKey);
       const bv = live.best(b.code, sortKey);
       if (av === null && bv === null) return popularity(a.code) - popularity(b.code) || a.code.localeCompare(b.code);
@@ -3360,7 +3437,8 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
       setSortDir((dir) => (dir === "asc" ? "desc" : "asc"));
     } else {
       setSortKey(key);
-      setSortDir("asc");
+      // "Platform difference" is most useful largest-first, so start it descending.
+      setSortDir(key === "spread" ? "desc" : "asc");
     }
     setPage(0);
   };
@@ -3417,7 +3495,7 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-line">
-            <table className="w-full min-w-[1240px] border-collapse text-sm">
+            <table className="w-full min-w-[1380px] border-collapse text-sm">
               <thead>
                 <tr className="bg-surface/70 text-left">
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" onClick={() => toggleSort("code")}>
@@ -3430,13 +3508,6 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.mastercardCount > 0 ? `Mastercard 官方持卡人账单汇率（mastercard.com 公开接口，汇率日期 ${live.mastercardDate || "未知"}）` : "Mastercard 官方接口尚未返回数据"} onClick={() => toggleSort("mastercard")}>
                     MASTERCARD {sortIndicator(sortKey, sortDir, "mastercard")}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.visaEnv === "production" ? "Visa 官方外汇接口（生产环境，真实清算汇率）" : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"} onClick={() => toggleSort("visa")}>
-                    VISA{" "}
-                    {live.visaEnv !== "production" ? (
-                      <span className="ml-1 rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">SANDBOX</span>
-                    ) : null}
-                    {sortIndicator(sortKey, sortDir, "visa")}
-                  </th>
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-accent" onClick={() => toggleSort("google")}>
                     平行市场 Google {sortIndicator(sortKey, sortDir, "google")}
                   </th>
@@ -3446,11 +3517,25 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-accent" onClick={() => toggleSort("xe")}>
                     官方② XE {sortIndicator(sortKey, sortDir, "xe")}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title="currency-api 每日快照（主数据源）" onClick={() => toggleSort("google")}>
-                    currency-api {sortIndicator(sortKey, sortDir, "code")}
+                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title="currency-api 每日快照（主数据源）" onClick={() => toggleSort("reference")}>
+                    currency-api {sortIndicator(sortKey, sortDir, "reference")}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title="ExchangeRate-API 开放接口（备用数据源，同时用于交叉校验）">
+                  <th className="px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title="ExchangeRate-API 开放接口（备用数据源，同时用于交叉校验）">
                     ExchangeRate-API
+                  </th>
+                  <th
+                    className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted"
+                    title="各平台汇率相对中位数的最大偏差（已排除 Visa）。只有 1 个来源的币种无法计算差异，排在有数据的币种之后。"
+                    onClick={() => toggleSort("spread")}
+                  >
+                    平台差异 {sortIndicator(sortKey, sortDir, "spread")}
+                  </th>
+                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.visaEnv === "production" ? "Visa 官方外汇接口（生产环境，真实清算汇率）" : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"} onClick={() => toggleSort("visa")}>
+                    VISA{" "}
+                    {live.visaEnv !== "production" ? (
+                      <span className="ml-1 rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">SANDBOX</span>
+                    ) : null}
+                    {sortIndicator(sortKey, sortDir, "visa")}
                   </th>
                 </tr>
               </thead>
@@ -3466,18 +3551,19 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                       <td className="whitespace-nowrap px-4 py-2.5 text-muted">{currency.symbol}</td>
                       <RateCell value={live.getUnionPay(currency.code)} real />
                       <RateCell value={live.getMastercard(currency.code)} real />
-                      <RateCell value={live.getVisa(currency.code)} real />
                       <RateCell value={live.getGoogle(currency.code)} highlight />
                       <RateCell value={live.getSina(currency.code)} highlight />
                       <RateCell value={live.getXe(currency.code)} highlight />
                       <RateCell value={live.get(currency.code)} real />
                       <RateCell value={live.getBackup(currency.code)} muted />
+                      <SpreadCell spread={live.spread(currency.code)} />
+                      <RateCell value={live.getVisa(currency.code)} real />
                     </tr>
                   );
                 })}
                 {!pageRows.length ? (
                   <tr>
-                    <td colSpan={10} className="px-4 py-10 text-center text-sm text-muted">
+                    <td colSpan={11} className="px-4 py-10 text-center text-sm text-muted">
                       {settings.privacyMode ? "隐私模式下不加载汇率。关闭 Privacy First Mode 后刷新。" : "没有匹配的币种。"}
                     </td>
                   </tr>
@@ -3527,6 +3613,10 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
             <strong>MASTERCARD</strong>：{live.mastercardCount > 0
               ? `取自 mastercard.com 官网货币转换器的公开接口，是 Mastercard 公布的持卡人账单汇率，覆盖 ${live.mastercardCount} 个常用币种，汇率日期 ${live.mastercardDate || "未知"}`
               : "Mastercard 接口暂未返回数据，该列显示为空（不再使用任何推算值）"}。该接口不需要 API Key，但无 CORS 头，经由本地转发服务读取。
+            <br />
+            <strong>平台差异</strong>：取该币种在银联 / Mastercard / Google / 新浪 / XE / currency-api / ExchangeRate-API 之间的报价，以<strong>中位数</strong>为基准计算最大偏差百分比（不用平均值，避免单个异常报价把基准拉偏）。
+            <strong>Visa 不参与计算</strong>——当前用的是沙箱模拟数据，偏差可达数十个百分点，会淹没真实差异。
+            点击列头按差异降序排列，<strong>差异越大越靠前</strong>；只有一个来源有数据的币种无法比较，显示 <code>—</code> 并统一排在有数据的币种之后。
           </Notice>
         </div>
       </Panel>
