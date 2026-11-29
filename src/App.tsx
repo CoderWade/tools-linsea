@@ -3577,9 +3577,19 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   >
                     平台差异 {sortIndicator(sortKey, sortDir, "spread")}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.visaEnv === "production" ? "Visa 官方外汇接口（生产环境，真实清算汇率）" : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"} onClick={() => toggleSort("visa")}>
+                  <th
+                    className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted"
+                    title={
+                      live.networkSources.visa === "mirror"
+                        ? `Visa 官方卡组织汇率（daily-exchange-rates 镜像，汇率日期 ${live.visaCount > 0 ? "见说明" : "未知"}）`
+                        : live.visaEnv === "production"
+                          ? "Visa 官方外汇接口（生产环境，真实清算汇率）"
+                          : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"
+                    }
+                    onClick={() => toggleSort("visa")}
+                  >
                     VISA{" "}
-                    {live.visaEnv !== "production" ? (
+                    {live.visaCount > 0 && live.networkSources.visa !== "mirror" && live.visaEnv !== "production" ? (
                       <span className="ml-1 rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">SANDBOX</span>
                     ) : null}
                     {sortIndicator(sortKey, sortDir, "visa")}
