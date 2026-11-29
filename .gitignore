@@ -12,3 +12,8 @@ tsconfig.tsbuildinfo
 
 # Snapshot output (generated at runtime, mounted as a docker volume in production)
 data/
+
+# Local scratch files used while probing upstreams
+_*.json
+_*.mjs
+_*.cjs
