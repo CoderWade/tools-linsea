@@ -62,6 +62,7 @@ import { openRpcSession, rpcBatch, rpcRequest, type RpcSession } from "./lib/rpc
 import { CURRENCIES, CURRENCY_BY_CODE, POPULAR_CODES, flagEmoji } from "./lib/currencies";
 import { RATE_ATTRIBUTION, REFRESH_WINDOW_END, REFRESH_WINDOW_START, fetchDailyRates, fetchMastercardRates, fetchSourceRates, fetchUnionPayRates, fetchVisaRates, inRefreshWindow, todayKey, type RateCrossCheck } from "./lib/dailyRates";
 import { computeSpread, isUsableRate, type RateSortKey, type SpreadResult } from "./lib/rates";
+import { EXCHANGE_COLUMNS } from "./lib/rateColumns";
 
 type CategoryId = "reverse" | "crypto" | "developer" | "general" | "exchange";
 type ToolId =
