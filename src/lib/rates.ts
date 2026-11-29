@@ -9,6 +9,7 @@ export type RateSortKey =
   | "unionpay"
   | "mastercard"
   | "visa"
+  | "jcb"
   | "google"
   | "sina"
   | "xe"

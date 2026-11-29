@@ -17,6 +17,7 @@ import http from "node:http";
 import { mkdir, readFile, writeFile, readdir, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { fetchMirrorFeed } from "./mirror.mjs";
 
 const PORT = Number(process.env.SNAPSHOT_PORT || 8792);
 const DIR = process.env.SNAPSHOT_DIR || "/app/data";
@@ -83,8 +84,19 @@ async function collect() {
   }
 
   // Reference feeds come from the same relays the browser used.
-  const [unp, sources, visa, mastercard] = await Promise.all([
+  const [unp, unionpayMirror, sources, visa, mastercard, jcb] = await Promise.all([
     Promise.resolve(unionpay),
+    (async () => {
+      try {
+        const feed = await fetchMirrorFeed("unionpay");
+        console.log(`[snapshot] unionpay <- mirror (${feed.date}, ${feed.count} codes)`);
+        return { rates: feed.rates, date: feed.date, via: "mirror" };
+      } catch (error) {
+        console.log(`[snapshot] unionpay mirror failed (${error.message}); falling back to relay`);
+        errors["unionpay:mirror"] = error.message;
+        return { rates: {}, date: "", via: "none" };
+      }
+    })(),
     (async () => {
       const out = { google: {}, sina: {}, xe: {}, errors: {} };
       // The relay paces Google/XE at ~11-12s per currency. It also caps how many
@@ -118,11 +130,61 @@ async function collect() {
       }
       return out;
     })(),
-    getJson(`${endpoints.visa}/api/visa?codes=${ALL_CODES}`, "visa"),
-    getJson(`${endpoints.mastercard}/api/mastercard?codes=${ALL_CODES}`, "mastercard"),
+    // Card networks: mirror first, own scraper second. See server/mirror.mjs for
+    // why the mirror is preferred (Visa's calculator rejects datacenter IPs).
+    (async () => {
+      try {
+        const feed = await fetchMirrorFeed("visa");
+        console.log(`[snapshot] visa <- mirror (${feed.date}, ${feed.count} codes)`);
+        return { rates: feed.rates, env: "mirror", date: feed.date, via: "mirror" };
+      } catch (error) {
+        console.log(`[snapshot] visa mirror failed (${error.message}); falling back to scraper`);
+        errors["visa:mirror"] = error.message;
+        const fallback = await getJson(`${endpoints.visa}/api/visa?codes=${ALL_CODES}`, "visa");
+        return fallback
+          ? { rates: fallback.rates || {}, env: fallback.env || "", date: "", via: "scraper" }
+          : { rates: {}, env: "", date: "", via: "none" };
+      }
+    })(),
+    (async () => {
+      try {
+        const feed = await fetchMirrorFeed("mastercard");
+        console.log(`[snapshot] mastercard <- mirror (${feed.date}, ${feed.count} codes)`);
+        return { rates: feed.rates, date: feed.date, via: "mirror" };
+      } catch (error) {
+        console.log(`[snapshot] mastercard mirror failed (${error.message}); falling back to scraper`);
+        errors["mastercard:mirror"] = error.message;
+        const fallback = await getJson(`${endpoints.mastercard}/api/mastercard?codes=${ALL_CODES}`, "mastercard");
+        return fallback
+          ? { rates: fallback.rates || {}, date: fallback.fxDate || "", via: "scraper" }
+          : { rates: {}, date: "", via: "none" };
+      }
+    })(),
+    // JCB has no scraper of its own; the mirror is the only source.
+    (async () => {
+      try {
+        const feed = await fetchMirrorFeed("jcb");
+        console.log(`[snapshot] jcb <- mirror (${feed.date}, ${feed.count} codes)`);
+        return { rates: feed.rates, date: feed.date, via: "mirror" };
+      } catch (error) {
+        console.log(`[snapshot] jcb mirror failed: ${error.message}`);
+        errors["jcb:mirror"] = error.message;
+        return { rates: {}, date: "", via: "none" };
+      }
+    })(),
   ]);
 
-  return { unionpay: unp, sources, visa, mastercard, errors };
+  return {
+    unionpay: unp,
+    // UnionPay prefers the mirror too: its own file is a cross-rate matrix, while
+    // the mirror publishes a ready-made USD base covering all 160 currencies.
+    unionpayMirror,
+    sources,
+    visa,
+    mastercard,
+    jcb,
+    errors,
+  };
 }
 
 /**
@@ -171,25 +233,35 @@ function unionPayToUsd(entries) {
 
 /** Build the same shape the frontend already caches. */
 function buildSnapshot(collected) {
-  const { unionpay, sources, visa, mastercard } = collected;
-  const unionPayRates = unionPayToUsd(unionpay?.entries);
-  const upDate = unionpay?.date || "";
+  const { unionpay, unionpayMirror, sources, visa, mastercard, jcb } = collected;
+
+  // Prefer the mirror's ready-made USD base; the relay's cross-rate matrix is
+  // the fallback and covers fewer currencies.
+  const mirrorUp = unionpayMirror?.rates || {};
+  const relayUp = unionPayToUsd(unionpay?.entries);
+  const unionPayRates = Object.keys(mirrorUp).length ? mirrorUp : relayUp;
+  const upDate = unionpayMirror?.date || unionpay?.date || "";
 
   return {
     ok: true,
     generatedAt: new Date().toISOString(),
-    // Reference column comes from the sources relay when available; the frontend
-    // keeps using its own currency-api primary feed for the reference columns.
     unionPay: unionPayRates,
     unionPayDate: upDate,
     unionPayNote: upDate ? `银联 ${upDate} 官方清算汇率` : "银联未取到数据",
+    unionPaySource: unionpayMirror?.via === "mirror" ? "mirror" : "relay",
     google: sources?.google || {},
     sina: sources?.sina || {},
     xe: sources?.xe || {},
     visa: visa?.rates || {},
     visaEnv: visa?.env || "",
+    visaDate: visa?.date || "",
+    visaSource: visa?.via || "none",
     mastercard: mastercard?.rates || {},
-    mastercardDate: mastercard?.fxDate || "",
+    mastercardDate: mastercard?.date || "",
+    mastercardSource: mastercard?.via || "none",
+    jcb: jcb?.rates || {},
+    jcbDate: jcb?.date || "",
+    jcbSource: jcb?.via || "none",
     errors: collected.errors || {},
   };
 }
@@ -297,7 +369,8 @@ async function refresh() {
         `(unionpay=${Object.keys(snapshot.unionPay).length} ` +
         `google=${Object.keys(snapshot.google).length} sina=${Object.keys(snapshot.sina).length} ` +
         `xe=${Object.keys(snapshot.xe).length} visa=${Object.keys(snapshot.visa).length} ` +
-        `mc=${Object.keys(snapshot.mastercard).length})`,
+        `mc=${Object.keys(snapshot.mastercard).length} jcb=${Object.keys(snapshot.jcb || {}).length} | ` +
+        `sources: up=${snapshot.unionPaySource} visa=${snapshot.visaSource} mc=${snapshot.mastercardSource} jcb=${snapshot.jcbSource})`,
     );
     return snapshot;
   })().finally(() => {

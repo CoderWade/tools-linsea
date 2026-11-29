@@ -2843,8 +2843,15 @@ type StoredRates = {
   backupRates: Record<string, number>;
   visa: Record<string, number>;
   visaEnv: string;
+  visaDate?: string;
+  visaSource?: string;
   mastercard: Record<string, number>;
   mastercardDate: string;
+  mastercardSource?: string;
+  jcb?: Record<string, number>;
+  jcbDate?: string;
+  jcbSource?: string;
+  unionPaySource?: string;
   crossCheck: RateCrossCheck | null;
   fetchedDay: string;
 };
@@ -2875,6 +2882,15 @@ function useRateTable(enabled: boolean) {
   const [visaEnv, setVisaEnv] = useState("");
   const [mastercard, setMastercard] = useState<Record<string, number>>({});
   const [mastercardDate, setMastercardDate] = useState("");
+  const [jcb, setJcb] = useState<Record<string, number>>({});
+  const [jcbDate, setJcbDate] = useState("");
+  // Where each card-network column came from ("mirror" | "scraper" | "none").
+  const [networkSources, setNetworkSources] = useState<{
+    visa: string;
+    mastercard: string;
+    jcb: string;
+    unionPay: string;
+  }>({ visa: "", mastercard: "", jcb: "", unionPay: "" });
   const [crossCheck, setCrossCheck] = useState<RateCrossCheck | null>(null);
   const [refreshedDay, setRefreshedDay] = useState("");
 
@@ -3060,6 +3076,13 @@ function useRateTable(enabled: boolean) {
         visaEnv?: string;
         mastercard?: Record<string, number>;
         mastercardDate?: string;
+        mastercardSource?: string;
+        visaDate?: string;
+        visaSource?: string;
+        jcb?: Record<string, number>;
+        jcbDate?: string;
+        jcbSource?: string;
+        unionPaySource?: string;
       };
       if (!snap.ok) return false;
 
@@ -3075,6 +3098,14 @@ function useRateTable(enabled: boolean) {
       setVisaEnv(snap.visaEnv || "");
       setMastercard(snap.mastercard || {});
       setMastercardDate(snap.mastercardDate || "");
+      setJcb(snap.jcb || {});
+      setJcbDate(snap.jcbDate || "");
+      setNetworkSources({
+        visa: snap.visaSource || "",
+        mastercard: snap.mastercardSource || "",
+        jcb: snap.jcbSource || "",
+        unionPay: snap.unionPaySource || "",
+      });
 
       const day = (snap.generatedAt || "").slice(0, 10) || todayKey();
       setRefreshedDay(day);
@@ -3185,6 +3216,13 @@ function useRateTable(enabled: boolean) {
     },
     [mastercard],
   );
+  const getJcb = useCallback(
+    (code: string) => {
+      const value = jcb[code];
+      return typeof value === "number" && value > 0 ? value : null;
+    },
+    [jcb],
+  );
   const getBackup = useCallback(
     (code: string) => {
       const value = backupRates[code];
@@ -3219,6 +3257,7 @@ function useRateTable(enabled: boolean) {
       if (code === "USD") return 1;
       if (key === "unionpay") return getUnionPay(code) ?? null;
       if (key === "mastercard") return getMastercard(code) ?? null;
+      if (key === "jcb") return getJcb(code) ?? null;
       if (key === "visa") return getVisa(code) ?? null;
       if (key === "google") return getGoogle(code) ?? null;
       if (key === "sina") return getSina(code) ?? null;
@@ -3227,7 +3266,7 @@ function useRateTable(enabled: boolean) {
       if (key === "code" || key === "spread") return null;
       return get(code);
     },
-    [get, getUnionPay, getMastercard, getVisa, getGoogle, getSina, getXe],
+    [get, getUnionPay, getMastercard, getJcb, getVisa, getGoogle, getSina, getXe],
   );
 
   /**
@@ -3241,6 +3280,7 @@ function useRateTable(enabled: boolean) {
       const candidates: Array<{ key: string; label: string; value: number | null }> = [
         { key: "unionpay", label: "银联", value: getUnionPay(code) },
         { key: "mastercard", label: "Mastercard", value: getMastercard(code) },
+        { key: "jcb", label: "JCB", value: getJcb(code) },
         { key: "google", label: "Google", value: getGoogle(code) },
         { key: "sina", label: "新浪", value: getSina(code) },
         { key: "xe", label: "XE", value: getXe(code) },
@@ -3253,7 +3293,7 @@ function useRateTable(enabled: boolean) {
           .map((c) => ({ key: c.key, label: c.label, value: c.value })),
       );
     },
-    [get, getUnionPay, getMastercard, getGoogle, getSina, getXe, getBackup],
+    [get, getUnionPay, getMastercard, getJcb, getGoogle, getSina, getXe, getBackup],
   );
 
   const loadedCount = CURRENCIES.filter((currency) => hasAny(currency.code)).length;
@@ -3265,7 +3305,11 @@ function useRateTable(enabled: boolean) {
     getBackup,
     getVisa,
     getMastercard,
+    getJcb,
     mastercardDate,
+    jcbDate,
+    jcbCount: Object.keys(jcb).length,
+    networkSources,
     mastercardCount: Object.keys(mastercard).length,
     visaEnv,
     visaCount: Object.keys(visa).length,
@@ -3495,7 +3539,7 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
           </div>
 
           <div className="overflow-x-auto rounded-2xl border border-line">
-            <table className="w-full min-w-[1380px] border-collapse text-sm">
+            <table className="w-full min-w-[1480px] border-collapse text-sm">
               <thead>
                 <tr className="bg-surface/70 text-left">
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" onClick={() => toggleSort("code")}>
@@ -3505,8 +3549,11 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title="银联官方每日清算汇率" onClick={() => toggleSort("unionpay")}>
                     银联 {sortIndicator(sortKey, sortDir, "unionpay")}
                   </th>
-                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.mastercardCount > 0 ? `Mastercard 官方持卡人账单汇率（mastercard.com 公开接口，汇率日期 ${live.mastercardDate || "未知"}）` : "Mastercard 官方接口尚未返回数据"} onClick={() => toggleSort("mastercard")}>
+                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.mastercardCount > 0 ? `Mastercard 官方持卡人账单汇率（${live.networkSources.mastercard === "mirror" ? "daily-exchange-rates 镜像" : "mastercard.com 公开接口"}，汇率日期 ${live.mastercardDate || "未知"}）` : "Mastercard 接口尚未返回数据"} onClick={() => toggleSort("mastercard")}>
                     MASTERCARD {sortIndicator(sortKey, sortDir, "mastercard")}
+                  </th>
+                  <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.jcbCount > 0 ? `JCB 官方参考汇率（daily-exchange-rates 镜像，USD 中间价，汇率日期 ${live.jcbDate || "未知"}）` : "JCB 汇率尚未返回数据"} onClick={() => toggleSort("jcb")}>
+                    JCB {sortIndicator(sortKey, sortDir, "jcb")}
                   </th>
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-accent" onClick={() => toggleSort("google")}>
                     平行市场 Google {sortIndicator(sortKey, sortDir, "google")}
@@ -3551,6 +3598,7 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                       <td className="whitespace-nowrap px-4 py-2.5 text-muted">{currency.symbol}</td>
                       <RateCell value={live.getUnionPay(currency.code)} real />
                       <RateCell value={live.getMastercard(currency.code)} real />
+                      <RateCell value={live.getJcb(currency.code)} real />
                       <RateCell value={live.getGoogle(currency.code)} highlight />
                       <RateCell value={live.getSina(currency.code)} highlight />
                       <RateCell value={live.getXe(currency.code)} highlight />
@@ -3563,7 +3611,7 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                 })}
                 {!pageRows.length ? (
                   <tr>
-                    <td colSpan={11} className="px-4 py-10 text-center text-sm text-muted">
+                    <td colSpan={12} className="px-4 py-10 text-center text-sm text-muted">
                       {settings.privacyMode ? "隐私模式下不加载汇率。关闭 Privacy First Mode 后刷新。" : "没有匹配的币种。"}
                     </td>
                   </tr>
@@ -3605,14 +3653,20 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
             <strong>银联</strong>：银联国际公布的每日清算汇率（周一至周五更新，周末沿用周五汇率）。
             <br />
             <strong>VISA</strong>：{live.visaCount > 0
-              ? live.visaEnv === "production"
-                ? `Visa Developer Platform 官方外汇接口（生产环境），Visa 信用卡清算汇率，覆盖 ${live.visaCount} 个常用币种`
-                : `Visa Developer Platform 官方外汇接口 · SANDBOX 沙箱环境，覆盖 ${live.visaCount} 个常用币种。沙箱返回的是模拟数据，与真实市场汇率差距可达 40%，仅供接口连通性验证，不要用于实际换算`
+              ? live.networkSources.visa === "mirror"
+                ? `Visa 官方卡组织汇率，取自 cary17/daily-exchange-rates 镜像（该仓库用真实浏览器轮换 27 个 Visa 区域站点抓取，我们直连会被 Cloudflare 拦截），覆盖 ${live.visaCount} 个币种`
+                : live.visaEnv === "production"
+                  ? `Visa Developer Platform 官方外汇接口（生产环境），Visa 信用卡清算汇率，覆盖 ${live.visaCount} 个常用币种`
+                  : `Visa Developer Platform 官方外汇接口 · SANDBOX 沙箱环境，覆盖 ${live.visaCount} 个常用币种。沙箱返回的是模拟数据，与真实市场汇率差距可达 40%，仅供接口连通性验证，不要用于实际换算`
               : "Visa 官方接口暂未返回数据，该列显示为空（不再使用任何推算值）"}。Visa 官网本身有 Cloudflare 人机验证，无法直接抓取。
             <br />
             <strong>MASTERCARD</strong>：{live.mastercardCount > 0
               ? `取自 mastercard.com 官网货币转换器的公开接口，是 Mastercard 公布的持卡人账单汇率，覆盖 ${live.mastercardCount} 个常用币种，汇率日期 ${live.mastercardDate || "未知"}`
               : "Mastercard 接口暂未返回数据，该列显示为空（不再使用任何推算值）"}。该接口不需要 API Key，但无 CORS 头，经由本地转发服务读取。
+            <br />
+            <strong>JCB</strong>：{live.jcbCount > 0
+              ? `JCB 官方参考汇率（USD 中间价），取自 cary17/daily-exchange-rates 镜像，覆盖 ${live.jcbCount} 个币种，汇率日期 ${live.jcbDate || "未知"}`
+              : "JCB 汇率暂未返回数据，该列显示为空"}。JCB 没有公开的免密钥接口，镜像停更时会降级为空而不是编造数值。
             <br />
             <strong>平台差异</strong>：取该币种在银联 / Mastercard / Google / 新浪 / XE / currency-api / ExchangeRate-API 之间的报价，以<strong>中位数</strong>为基准计算最大偏差百分比（不用平均值，避免单个异常报价把基准拉偏）。
             <strong>Visa 不参与计算</strong>——当前用的是沙箱模拟数据，偏差可达数十个百分点，会淹没真实差异。
