@@ -423,6 +423,8 @@ type SourcesApiPayload = {
   rates?: Partial<Record<SourceKey, Record<string, number>>>;
   errors?: Record<string, string>;
   error?: string;
+  /** Codes the relay skipped this call; Cloudflare caps an origin response at ~100s. */
+  deferred?: string[];
 };
 
 /**
@@ -454,35 +456,45 @@ export async function fetchSourceRates(
 
     let done = 0;
     for (const chunk of chunks) {
-      try {
-        // Per-request timeout: pacing means a slow-but-healthy chunk still
-        // takes tens of seconds, so do not rely on the browser default.
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 90_000);
-        const onOuterAbort = () => controller.abort();
-        signal?.addEventListener("abort", onOuterAbort);
-        let response: Response;
+      // The relay may hand part of a call back when too many codes are uncached
+      // (Cloudflare cuts an origin response at ~100s). Collect them and sweep
+      // once more at the end instead of silently losing those currencies.
+      let pending: string[] = [...chunk];
+      for (let pass = 0; pass < 4 && pending.length; pass++) {
         try {
-          response = await fetch(`/api/sources?codes=${chunk.join(",")}`, { signal: controller.signal });
-        } finally {
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onOuterAbort);
-        }
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const payload = (await response.json()) as SourcesApiPayload;
-        if (!payload.ok || !payload.rates) throw new Error(payload.error || "bad payload");
-        for (const key of ["google", "sina", "xe"] as SourceKey[]) {
-          const part = payload.rates[key];
-          if (!part) continue;
-          for (const [code, value] of Object.entries(part)) {
-            if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-              rates[key][code.toUpperCase()] = value;
+          // Per-request timeout: pacing means a slow-but-healthy chunk still
+          // takes tens of seconds, so do not rely on the browser default.
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 90_000);
+          const onOuterAbort = () => controller.abort();
+          signal?.addEventListener("abort", onOuterAbort);
+          let response: Response;
+          try {
+            response = await fetch(`/api/sources?codes=${pending.join(",")}`, { signal: controller.signal });
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", onOuterAbort);
+          }
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const payload = (await response.json()) as SourcesApiPayload;
+          if (!payload.ok || !payload.rates) throw new Error(payload.error || "bad payload");
+          for (const key of ["google", "sina", "xe"] as SourceKey[]) {
+            const part = payload.rates[key];
+            if (!part) continue;
+            for (const [code, value] of Object.entries(part)) {
+              if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+                rates[key][code.toUpperCase()] = value;
+              }
             }
           }
+          // Everything the relay deferred is now cached upstream, so the next
+          // pass gets through them.
+          pending = Array.isArray(payload.deferred) ? payload.deferred : [];
+        } catch (error) {
+          if ((error as Error).name === "AbortError") throw error;
+          // A failed chunk must not abort the sweep; remaining chunks still run.
+          break;
         }
-      } catch (error) {
-        if ((error as Error).name === "AbortError") throw error;
-        // A failed chunk must not abort the sweep; remaining chunks still run.
       }
       done += chunk.length;
       onProgress?.(Math.min(done, list.length), list.length, snapshot(rates));

@@ -87,20 +87,34 @@ async function collect() {
     Promise.resolve(unionpay),
     (async () => {
       const out = { google: {}, sina: {}, xe: {}, errors: {} };
-      // The relay paces Google/XE at ~11s per currency, so one request for all
-      // 153 codes would hang for half an hour and hit the request timeout.
-      // Ask in small batches instead and merge as each returns.
+      // The relay paces Google/XE at ~11-12s per currency. It also caps how many
+      // uncached codes one call may request, because Cloudflare cuts an origin
+      // response at ~100s. Follow the `deferred` list until everything is swept.
       const batchSize = 8;
-      for (let i = 0; i < ALL_CODES.length; i += batchSize) {
-        const batch = ALL_CODES.slice(i, i + batchSize);
-        const part = await getJson(`${endpoints.sources}/api/sources?codes=${batch.join(",")}`, `sources:${i}`);
-        if (part && part.rates) {
+      let queue = [...ALL_CODES];
+      let pass = 0;
+      while (queue.length && pass < 40) {
+        const batch = queue.slice(0, batchSize);
+        const part = await getJson(`${endpoints.sources}/api/sources?codes=${batch.join(",")}`, `sources:${pass}`);
+        if (!part) {
+          // A failed call should not spin forever on the same codes.
+          break;
+        }
+        if (part.rates) {
           Object.assign(out.google, part.rates.google || {});
           Object.assign(out.sina, part.rates.sina || {});
           Object.assign(out.xe, part.rates.xe || {});
-          if (part.errors && Object.keys(part.errors).length) out.errors = { ...out.errors, ...part.errors };
-          delete errors[`sources:${i}`];
         }
+        const deferred = Array.isArray(part.deferred) ? part.deferred : [];
+        delete errors[`sources:${pass}`];
+        if (deferred.length) {
+          // Retried immediately: the ones just fetched are now cached, so the
+          // next call spends its budget on the remainder.
+          queue = deferred;
+        } else {
+          queue = queue.slice(batch.length);
+        }
+        pass += 1;
       }
       return out;
     })(),

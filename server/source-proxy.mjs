@@ -414,14 +414,42 @@ const server = http.createServer(async (req, res) => {
 
   if (url.pathname === "/api/sources") {
     const raw = url.searchParams.get("codes") || "";
-    const codes = [...new Set(raw.split(",").map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c)))];
-    if (!codes.length) {
+    const requested = [...new Set(raw.split(",").map((c) => c.trim().toUpperCase()).filter((c) => /^[A-Z]{3}$/.test(c)))];
+    if (!requested.length) {
       json(res, 400, { ok: false, error: "provide ?codes=CNY,EUR" });
+      return;
+    }
+    // Google is paced at ~12s per currency. Everything cached answers instantly,
+    // so only the uncached remainder counts against the budget. Cloudflare cuts
+    // an origin response at ~100s on the free plan, which is why a 20-code cold
+    // request returned 524; cap the uncached work well under that and tell the
+    // caller which codes to ask for next.
+    const uncached = (code) => {
+      const hit = cache.get(`google:${code}`);
+      return !(hit && Date.now() - hit.at < CACHE_TTL_MS);
+    };
+    const MAX_UNCACHED = Number(process.env.SOURCES_MAX_UNCACHED || 6);
+    const deferred = [];
+    const codes = [];
+    let uncachedCount = 0;
+    for (const code of requested) {
+      if (uncached(code)) {
+        if (uncachedCount >= MAX_UNCACHED) {
+          deferred.push(code);
+          continue;
+        }
+        uncachedCount += 1;
+      }
+      codes.push(code);
+    }
+    if (!codes.length) {
+      json(res, 429, { ok: false, error: "all requested codes are queued for the next call", deferred });
       return;
     }
 
     const rates = { google: {}, sina: {}, xe: {} };
     const errors = {};
+    if (deferred.length) errors.deferred = `${deferred.length} 个币种超出单次上限，请用 deferred 重试`;
 
     // Sina: one batch, cached per currency (a batch-level cache would return a
     // stale subset when a later request asks for different currencies).
@@ -490,7 +518,7 @@ const server = http.createServer(async (req, res) => {
         : (Object.assign(rates.google, pickCached(codes, "google")), Promise.resolve()),
     ]);
 
-    json(res, 200, { ok: true, asOf: new Date().toISOString(), rates, errors });
+    json(res, 200, { ok: true, asOf: new Date().toISOString(), rates, errors, deferred });
     return;
   }
 
