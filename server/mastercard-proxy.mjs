@@ -21,7 +21,11 @@ import http from "node:http";
 
 const PORT = Number(process.env.MC_PROXY_PORT || 8791);
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const CONCURRENCY = Number(process.env.MC_CONCURRENCY || 3);
+// Mastercard's public endpoint blocks an IP that sweeps too fast, and the block
+// outlasts the sweep. One request at a time with a fixed gap keeps a full
+// 153-currency sweep under the threshold; a burst gets Access Denied instead.
+const CONCURRENCY = Number(process.env.MC_CONCURRENCY || 1);
+const MIN_GAP_MS = Number(process.env.MC_MIN_GAP_MS || 350);
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -45,6 +49,28 @@ const cache = new Map();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Global rate limiter. Every upstream call claims a slot, so the pace is the
+ * same whether one caller asks for 1 currency or 153: a per-worker sleep still
+ * multiplies the rate by the concurrency factor and got the IP blocked.
+ */
+let nextSlotAt = 0;
+async function claimSlot() {
+  const now = Date.now();
+  const slot = Math.max(now, nextSlotAt);
+  nextSlotAt = slot + MIN_GAP_MS;
+  const wait = slot - now;
+  if (wait > 0) await sleep(wait);
+}
+
+/**
+ * Set once Mastercard answers Access Denied. The block lasts far longer than a
+ * sweep, so continuing to hammer it only extends it; serve what is cached (or
+ * nothing) until the cooldown expires.
+ */
+let blockedUntil = 0;
+const BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
+
+/**
  * Fetch 1 USD -> `code` from Mastercard.
  * Returns { rate, date } or throws with the upstream message.
  *
@@ -66,8 +92,18 @@ async function fetchRate(code, attempt = 0) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
   try {
+    await claimSlot();
     const response = await fetch(url, { headers: HEADERS, signal: controller.signal });
     const text = await response.text();
+
+    // Access Denied / 403 means the IP is throttled; stop the sweep immediately
+    // instead of burning the remaining codes against a blocked endpoint.
+    if (response.status === 403 || /Access Denied/i.test(text.slice(0, 200))) {
+      blockedUntil = Date.now() + BLOCK_COOLDOWN_MS;
+      const error = new Error("Mastercard 暂时限制访问（HTTP 403），已暂停抓取 30 分钟");
+      error.permanent = true;
+      throw error;
+    }
 
     let payload;
     try {
@@ -164,6 +200,10 @@ const server = http.createServer(async (req, res) => {
     const errors = {};
     const dates = new Set();
 
+    // While blocked, answer from cache only so a sweep finishes quietly instead
+    // of hammering an endpoint that is already refusing us.
+    const blocked = Date.now() < blockedUntil;
+
     await mapLimit(
       codes,
       CONCURRENCY,
@@ -178,12 +218,13 @@ const server = http.createServer(async (req, res) => {
           if (hit.date) dates.add(hit.date);
           return hit.rate;
         }
+        if (blocked) {
+          throw Object.assign(new Error("Mastercard 30 分钟内被限流，暂用缓存"), { permanent: true });
+        }
         const { rate, date } = await fetchRate(code);
         rates[code] = rate;
         if (date) dates.add(date);
         cache.set(code, { at: Date.now(), rate, date });
-        // Mastercard throttles bursts; a small gap keeps long sweeps stable.
-        await sleep(120);
         return rate;
       },
       (code, error) => {
