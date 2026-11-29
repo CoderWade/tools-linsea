@@ -3608,14 +3608,14 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                       <td className="whitespace-nowrap px-4 py-2.5 text-muted">{currency.symbol}</td>
                       <RateCell value={live.getUnionPay(currency.code)} real />
                       <RateCell value={live.getMastercard(currency.code)} real />
+                      <RateCell value={live.getVisa(currency.code)} real />
+                      <RateCell value={live.getJcb(currency.code)} real />
                       <RateCell value={live.getGoogle(currency.code)} highlight />
                       <RateCell value={live.getSina(currency.code)} highlight />
                       <RateCell value={live.getXe(currency.code)} highlight />
                       <RateCell value={live.get(currency.code)} real />
                       <RateCell value={live.getBackup(currency.code)} muted />
                       <SpreadCell spread={live.spread(currency.code)} />
-                      <RateCell value={live.getVisa(currency.code)} real />
-                      <RateCell value={live.getJcb(currency.code)} real />
                     </tr>
                   );
                 })}
