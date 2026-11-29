@@ -274,8 +274,13 @@ async function fetchGoogleOne(code) {
 
   const parse = (html) => {
     const patterns = [
+      // The quote table: "USD / CNY", <id>, null, [ <price>
       new RegExp(`"USD / ${escaped}"\\s*,\\s*\\d+\\s*,\\s*null\\s*,\\s*\\[\\s*([0-9]+(?:\\.[0-9]+)?)`),
       new RegExp(`,\\s*([0-9]+\\.[0-9]{3,8})\\s*,\\s*"USD / ${escaped}"`),
+      // ds:3 payload: ["/g/<id>|/m/<id>", null × 7, <price>]. Google reshuffles the
+      // markup regularly and dropped the readable label for some pairs, so this
+      // keeps the column alive when the first two shapes disappear.
+      /"(?:\/g\/|\/m\/)[0-9a-z]+",null(?:,null){6},([0-9]+(?:\.[0-9]+)?)/,
     ];
     for (const pattern of patterns) {
       const match = html.match(pattern);
@@ -287,6 +292,7 @@ async function fetchGoogleOne(code) {
     return null;
   };
 
+  let transient = null;
   try {
     const html = await fetchText(url, { Accept: "text/html,application/xhtml+xml" });
     const value = parse(html);
@@ -294,8 +300,10 @@ async function fetchGoogleOne(code) {
       googleFailures = 0;
       return value;
     }
-  } catch {
-    /* fall through to the .NET path */
+    // A 200 that does not contain a price is a parse/shape problem, not a block.
+    transient = new Error(`no price in page for ${code}`);
+  } catch (error) {
+    transient = error;
   }
 
   if (process.platform === "win32") {
@@ -324,14 +332,22 @@ async function fetchGoogleOne(code) {
     }
   }
 
-  // Trip immediately on a block. Google answers 403 consistently once it throttles
-  // us, so retrying every currency only burns 10-25s each and delays the rest of
-  // the sweep. Cool down, keep serving the other sources, and try again later.
-  googleFailures += 1;
-  if (googleFailures >= 1) {
-    googleCooldownUntil = Date.now() + 15 * 60_000;
+  // Only a real block should stop the sweep. A single reset, timeout or parse
+  // miss is transient: tripping the breaker on the first one is what left a
+  // 30-minute sweep with only 45 of 160 currencies, because one hiccup early on
+  // silenced Google for the remaining 15 minutes.
+  const message = String(transient && transient.message ? transient.message : transient);
+  const looksBlocked = /\b(403|429)\b|blocked|denied|captcha|unusual traffic/i.test(message);
+
+  if (looksBlocked) {
+    googleFailures += 1;
+    if (googleFailures >= 3) {
+      googleCooldownUntil = Date.now() + 15 * 60_000;
+      googleFailures = 0;
+    }
   }
-  throw new Error(`Google blocked for ${code}`);
+  // Transient errors leave the counter alone so the next currency still tries.
+  throw new Error(`Google unavailable for ${code}: ${message}`);
 }
 
 /** Values still inside the cache TTL, used to answer while a source cools down. */
