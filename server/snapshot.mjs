@@ -22,6 +22,18 @@ const PORT = Number(process.env.SNAPSHOT_PORT || 8792);
 const DIR = process.env.SNAPSHOT_DIR || "/app/data";
 const KEEP_DAYS = Number(process.env.SNAPSHOT_KEEP_DAYS || 14);
 
+/**
+ * The Google/XE sweep alone needs ~31 min, which leaves roughly 15 min of the
+ * one-hour window for a Mastercard retry after the relay's 30-min cooldown has
+ * been reached. One retry at +14 min fits; a second would overrun the window.
+ */
+const RETRY_SOURCES = ["mastercard"];
+/** Single retry, late enough for the relay cooldown to have expired. */
+const RETRY_DELAY_MS = [14 * 60_000];
+const MAX_RETRIES = RETRY_DELAY_MS.length;
+/** Hard stop for the whole sweep: never let it run past the refresh window. */
+const BUDGET_MS = Number(process.env.SNAPSHOT_BUDGET_MS || 52 * 60_000);
+
 
 const ISO_NUMERIC_SAFE = /^[A-Z]{3}$/;
 
@@ -188,13 +200,82 @@ async function prune() {
   }
 }
 
+/**
+ * Merge new data over whatever is already on disk.
+ *
+ * A source that is throttled or blocked on one run should not blank a column
+ * that was filled successfully earlier the same day, so a snapshot write keeps
+ * the newest known value for every currency a failed feed did not return.
+ */
+async function mergeWithLatest(fresh) {
+  const previous = await readLatest();
+  if (!previous || (previous.generatedAt || "").slice(0, 10) !== (fresh.generatedAt || "").slice(0, 10)) {
+    return fresh;
+  }
+  const merged = { ...fresh };
+  for (const key of ["unionPay", "google", "sina", "xe", "visa", "mastercard"]) {
+    merged[key] = { ...(previous[key] || {}), ...(fresh[key] || {}) };
+  }
+  // Keep the previous date labels when this run could not refresh them.
+  for (const key of ["unionPayDate", "unionPayNote", "visaEnv", "mastercardDate"]) {
+    if (!fresh[key] && previous[key]) merged[key] = previous[key];
+  }
+  return merged;
+}
+
+/**
+ * Retry the feeds that produced nothing, for up to `budgetMs`, before giving up.
+ *
+ * Mastercard blocks fast sweeps with a 403 that can outlast a single run. Rather
+ * than lose the column for the day, wait out the cooldown and try again inside
+ * the same 17:00-18:00 window.
+ */
+async function fillGaps(initial, deadline) {
+  let snapshot = initial;
+  const pending = RETRY_SOURCES.filter((key) => Object.keys(snapshot[key] || {}).length === 0);
+  if (!pending.length) return snapshot;
+
+  console.log(`[snapshot] retrying empty feeds: ${pending.join(", ")}`);
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    const waitMs = Math.min(RETRY_DELAY_MS[attempt - 1] || RETRY_DELAY_MS.at(-1), deadline - Date.now());
+    if (waitMs <= 0) break;
+    console.log(`[snapshot] wait ${Math.round(waitMs / 1000)}s before retry ${attempt}`);
+    await new Promise((r) => setTimeout(r, waitMs));
+    if (Date.now() >= deadline) break;
+
+    const stillPending = RETRY_SOURCES.filter((key) => Object.keys(snapshot[key] || {}).length === 0);
+    if (!stillPending.length) break;
+
+    const again = await collect();
+    // Only adopt the feeds we are retrying; the others already succeeded.
+    const patch = { ...snapshot };
+    for (const key of stillPending) {
+      const fresh = again[key] || {};
+      if (Object.keys(fresh).length) {
+        patch[key] = fresh;
+        console.log(`[snapshot] retry ${attempt} recovered ${key}: ${Object.keys(fresh).length}`);
+      }
+    }
+    snapshot = patch;
+  }
+  return snapshot;
+}
+
 let running = null;
 async function refresh() {
   if (running) return running;
   running = (async () => {
     const started = Date.now();
+    const deadline = started + Math.max(5 * 60_000, Number(process.env.SNAPSHOT_BUDGET_MS || BUDGET_MS));
+
     const collected = await collect();
-    const snapshot = buildSnapshot(collected);
+    let snapshot = buildSnapshot(collected);
+
+    // Wait out throttle windows for feeds that came back empty, as long as the
+    // hourly budget allows.
+    snapshot = await fillGaps(snapshot, deadline);
+    snapshot = await mergeWithLatest(snapshot);
+
     const file = await save(snapshot);
     await prune();
     console.log(
