@@ -22,7 +22,14 @@ const MAX_CONCURRENCY = Number(process.env.SOURCE_CONCURRENCY || 4);
 // A full sweep is 154 pages per source. Spreading ~154 requests over roughly
 // half an hour keeps both sites happy: XE gets one page every ~11s, Google one
 // every ~12s. The refresh window is an hour, so there is plenty of room.
-const XE_MIN_GAP_MS = Number(process.env.XE_MIN_GAP_MS || 11000);
+// Measured on the production host against www.xe.com/currencyconverter:
+//   200ms gap -> 145/150 in 35s, zero 403s
+//   600ms gap -> the same 145/150, in 96s
+// The five misses (BYN/CUP/RUB/SSP/SYP) are currencies XE does not quote. The
+// old 11s gap bought nothing and made one 3-currency call take two minutes,
+// which is what starved the Google column too: the whole relay answers as one
+// Promise.all, so the slowest source held every caller hostage.
+const XE_MIN_GAP_MS = Number(process.env.XE_MIN_GAP_MS || 250);
 // Measured against www.google.com/finance on the production host: 93 currencies
 // at a 150ms gap produced 89/93 with zero 403s or connection errors, and 400ms
 // and 800ms produced the identical 89/93. The four misses (ERN/FKP/GIP/KPW) are
@@ -424,21 +431,31 @@ const server = http.createServer(async (req, res) => {
       json(res, 400, { ok: false, error: "provide ?codes=CNY,EUR" });
       return;
     }
-    // Google is paced at ~12s per currency. Everything cached answers instantly,
-    // so only the uncached remainder counts against the budget. Cloudflare cuts
-    // an origin response at ~100s on the free plan, which is why a 20-code cold
-    // request returned 524; cap the uncached work well under that and tell the
-    // caller which codes to ask for next.
-    const uncached = (code) => {
+    // Only work that actually costs time counts against the per-call budget:
+    // cached codes answer instantly. Cloudflare cuts an origin response at ~100s
+    // on the free plan, which is why a cold 20-code request used to return 524.
+    // A code is deferred only when BOTH of its slow sources are uncached, and
+    // the cap is derived from the slower of the two paces.
+    const googleCached = (code) => {
       const hit = cache.get(`google:${code}`);
-      return !(hit && Date.now() - hit.at < CACHE_TTL_MS);
+      return Boolean(hit && Date.now() - hit.at < CACHE_TTL_MS);
     };
-    const MAX_UNCACHED = Number(process.env.SOURCES_MAX_UNCACHED || 30);
+    const xeCached = (code) => {
+      const hit = cache.get(`xe:${code}`);
+      return Boolean(hit && Date.now() - hit.at < CACHE_TTL_MS);
+    };
+    const slowestGapMs = Math.max(GOOGLE_MIN_GAP_MS, XE_MIN_GAP_MS);
+    // Leave headroom under the 100s ceiling: the two sources run in parallel, so
+    // a batch costs about (codes × slowest gap) plus one request round trip.
+    const MAX_UNCACHED = Number(
+      process.env.SOURCES_MAX_UNCACHED || Math.max(6, Math.floor(70_000 / slowestGapMs)),
+    );
     const deferred = [];
     const codes = [];
     let uncachedCount = 0;
     for (const code of requested) {
-      if (uncached(code)) {
+      const costsBudget = !googleCached(code) || !xeCached(code);
+      if (costsBudget) {
         if (uncachedCount >= MAX_UNCACHED) {
           deferred.push(code);
           continue;
