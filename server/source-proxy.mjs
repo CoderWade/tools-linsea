@@ -23,7 +23,12 @@ const MAX_CONCURRENCY = Number(process.env.SOURCE_CONCURRENCY || 4);
 // half an hour keeps both sites happy: XE gets one page every ~11s, Google one
 // every ~12s. The refresh window is an hour, so there is plenty of room.
 const XE_MIN_GAP_MS = Number(process.env.XE_MIN_GAP_MS || 11000);
-const GOOGLE_MIN_GAP_MS = Number(process.env.GOOGLE_MIN_GAP_MS || 12000);
+// Measured against www.google.com/finance on the production host: 93 currencies
+// at a 150ms gap produced 89/93 with zero 403s or connection errors, and 400ms
+// and 800ms produced the identical 89/93. The four misses (ERN/FKP/GIP/KPW) are
+// pairs Google simply does not publish. The old 12s gap made a full sweep take
+// 30 minutes and gave the breaker far more chances to silence the column.
+const GOOGLE_MIN_GAP_MS = Number(process.env.GOOGLE_MIN_GAP_MS || 400);
 
 // Earliest moment the next request to a given site may start.
 const nextSlotAt = new Map();
@@ -428,7 +433,7 @@ const server = http.createServer(async (req, res) => {
       const hit = cache.get(`google:${code}`);
       return !(hit && Date.now() - hit.at < CACHE_TTL_MS);
     };
-    const MAX_UNCACHED = Number(process.env.SOURCES_MAX_UNCACHED || 6);
+    const MAX_UNCACHED = Number(process.env.SOURCES_MAX_UNCACHED || 30);
     const deferred = [];
     const codes = [];
     let uncachedCount = 0;

@@ -3552,6 +3552,23 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.mastercardCount > 0 ? `Mastercard 官方持卡人账单汇率（${live.networkSources.mastercard === "mirror" ? "daily-exchange-rates 镜像" : "mastercard.com 公开接口"}，汇率日期 ${live.mastercardDate || "未知"}）` : "Mastercard 接口尚未返回数据"} onClick={() => toggleSort("mastercard")}>
                     MASTERCARD {sortIndicator(sortKey, sortDir, "mastercard")}
                   </th>
+                  <th
+                    className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted"
+                    title={
+                      live.networkSources.visa === "mirror"
+                        ? `Visa 官方卡组织汇率（daily-exchange-rates 镜像，汇率日期 ${live.visaCount > 0 ? "见说明" : "未知"}）`
+                        : live.visaEnv === "production"
+                          ? "Visa 官方外汇接口（生产环境，真实清算汇率）"
+                          : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"
+                    }
+                    onClick={() => toggleSort("visa")}
+                  >
+                    VISA{" "}
+                    {live.visaCount > 0 && live.networkSources.visa !== "mirror" && live.visaEnv !== "production" ? (
+                      <span className="ml-1 rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">SANDBOX</span>
+                    ) : null}
+                    {sortIndicator(sortKey, sortDir, "visa")}
+                  </th>
                   <th className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted" title={live.jcbCount > 0 ? `JCB 官方参考汇率（daily-exchange-rates 镜像，USD 中间价，汇率日期 ${live.jcbDate || "未知"}）` : "JCB 汇率尚未返回数据"} onClick={() => toggleSort("jcb")}>
                     JCB {sortIndicator(sortKey, sortDir, "jcb")}
                   </th>
@@ -3577,23 +3594,6 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                   >
                     平台差异 {sortIndicator(sortKey, sortDir, "spread")}
                   </th>
-                  <th
-                    className="cursor-pointer whitespace-nowrap px-4 py-3 text-xs font-black uppercase tracking-wide text-muted"
-                    title={
-                      live.networkSources.visa === "mirror"
-                        ? `Visa 官方卡组织汇率（daily-exchange-rates 镜像，汇率日期 ${live.visaCount > 0 ? "见说明" : "未知"}）`
-                        : live.visaEnv === "production"
-                          ? "Visa 官方外汇接口（生产环境，真实清算汇率）"
-                          : "Visa 官方外汇接口 · SANDBOX 沙箱模拟数据，仅供接口验证，不是真实汇率"
-                    }
-                    onClick={() => toggleSort("visa")}
-                  >
-                    VISA{" "}
-                    {live.visaCount > 0 && live.networkSources.visa !== "mirror" && live.visaEnv !== "production" ? (
-                      <span className="ml-1 rounded bg-amber-400/20 px-1 py-0.5 text-[9px] font-bold text-amber-600 dark:text-amber-300">SANDBOX</span>
-                    ) : null}
-                    {sortIndicator(sortKey, sortDir, "visa")}
-                  </th>
                 </tr>
               </thead>
               <tbody>
@@ -3608,7 +3608,6 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                       <td className="whitespace-nowrap px-4 py-2.5 text-muted">{currency.symbol}</td>
                       <RateCell value={live.getUnionPay(currency.code)} real />
                       <RateCell value={live.getMastercard(currency.code)} real />
-                      <RateCell value={live.getJcb(currency.code)} real />
                       <RateCell value={live.getGoogle(currency.code)} highlight />
                       <RateCell value={live.getSina(currency.code)} highlight />
                       <RateCell value={live.getXe(currency.code)} highlight />
@@ -3616,6 +3615,7 @@ function ExchangeRateTool({ settings }: { settings: Settings }) {
                       <RateCell value={live.getBackup(currency.code)} muted />
                       <SpreadCell spread={live.spread(currency.code)} />
                       <RateCell value={live.getVisa(currency.code)} real />
+                      <RateCell value={live.getJcb(currency.code)} real />
                     </tr>
                   );
                 })}
