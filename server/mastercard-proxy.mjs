@@ -47,8 +47,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * Fetch 1 USD -> `code` from Mastercard.
  * Returns { rate, date } or throws with the upstream message.
+ *
+ * A cold sweep fires ~150 of these back to back, and the upstream occasionally
+ * answers slowly or drops a connection. Those failures are transient, while an
+ * "invalid currency" reply is permanent. Retrying only the former keeps the
+ * sweep from silently losing currencies without wasting calls on the latter.
  */
-async function fetchRate(code) {
+async function fetchRate(code, attempt = 0) {
   const params = new URLSearchParams({
     transaction_currency: "USD",
     cardholder_billing_currency: code,
@@ -59,7 +64,7 @@ async function fetchRate(code) {
   const url = `${BASE}${PATH}?${params.toString()}`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
+  const timer = setTimeout(() => controller.abort(), 30_000);
   try {
     const response = await fetch(url, { headers: HEADERS, signal: controller.signal });
     const text = await response.text();
@@ -73,18 +78,33 @@ async function fetchRate(code) {
 
     const data = payload?.data;
     if (!data) throw new Error(payload?.data?.errorMessage || text.slice(0, 120));
-    if (data.errorMessage) throw new Error(data.errorMessage);
+    if (data.errorMessage) {
+      const message = data.errorMessage;
+      // "Currency is invalid" means Mastercard genuinely does not quote it.
+      if (/invalid/i.test(message)) {
+        const error = new Error(message);
+        error.permanent = true;
+        throw error;
+      }
+      throw new Error(message);
+    }
 
     const rate = Number(data.conversionRate);
     if (!Number.isFinite(rate) || rate <= 0) throw new Error(`no rate in response for ${code}`);
 
     return { rate, date: data.fxDate || "" };
+  } catch (error) {
+    if (error?.permanent) throw error;
+    if (attempt >= 2) throw error;
+    // Brief backoff so a throttled burst can recover.
+    await sleep(400 * (attempt + 1));
+    return fetchRate(code, attempt + 1);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function mapLimit(items, limit, worker) {
+async function mapLimit(items, limit, worker, onError) {
   const results = {};
   let cursor = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -95,8 +115,10 @@ async function mapLimit(items, limit, worker) {
       try {
         const value = await worker(code);
         if (value) results[code] = value;
-      } catch {
-        /* skip this currency */
+      } catch (error) {
+        // Never drop a currency silently: the caller records why it is missing so
+        // a blank cell can be distinguished from "Mastercard does not quote it".
+        onError?.(code, error);
       }
     }
   });
@@ -142,18 +164,20 @@ const server = http.createServer(async (req, res) => {
     const errors = {};
     const dates = new Set();
 
-    await mapLimit(codes, CONCURRENCY, async (code) => {
-      if (code === "USD") {
-        rates.USD = 1;
-        return 1;
-      }
-      const hit = cache.get(code);
-      if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-        rates[code] = hit.rate;
-        if (hit.date) dates.add(hit.date);
-        return hit.rate;
-      }
-      try {
+    await mapLimit(
+      codes,
+      CONCURRENCY,
+      async (code) => {
+        if (code === "USD") {
+          rates.USD = 1;
+          return 1;
+        }
+        const hit = cache.get(code);
+        if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+          rates[code] = hit.rate;
+          if (hit.date) dates.add(hit.date);
+          return hit.rate;
+        }
         const { rate, date } = await fetchRate(code);
         rates[code] = rate;
         if (date) dates.add(date);
@@ -161,11 +185,11 @@ const server = http.createServer(async (req, res) => {
         // Mastercard throttles bursts; a small gap keeps long sweeps stable.
         await sleep(120);
         return rate;
-      } catch (error) {
-        errors[code] = error.message;
-        throw error;
-      }
-    });
+      },
+      (code, error) => {
+        errors[code] = (error && error.message) || String(error);
+      },
+    );
 
     json(res, 200, {
       ok: true,
